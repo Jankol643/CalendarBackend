@@ -164,100 +164,87 @@ class AuthController extends Controller {
     /**
      * Login user and generate JWT token
      */
+    /**
+     * Login user and generate JWT token
+     */
     public function login(Request $request): JsonResponse {
         $startTime = microtime(true);
-        AppLogger::info('Login attempt started', [
-            'ip' => $request->ip(),
-            'email' => $request->input('email'),
-            'environment' => app()->environment()
-        ]);
+        $isLocal = $this->isLocalEnvironment();
+        $ip = $request->ip();
 
         $this->validateLogin($request);
 
-        $credentials = $request->only('email', 'password');
-        $email = $credentials['email'];
-        $ip = $request->ip();
+        $email = $request->input('email');
+        $password = $request->input('password');
+        $rateLimiterKey = 'login_attempts:' . md5($ip . '|' . $email);
 
-        if (!$this->isLocalEnvironment()) {
-            $rateLimiterKey = 'login_attempts:' . md5($ip . '|' . $email);
-            if ($this->hasTooManyLoginAttempts($rateLimiterKey)) {
-                $retryAfter = Cache::get($rateLimiterKey . ':timer', self::RATE_LIMIT_TTL);
-                AppLogger::warning('Rate limit exceeded', ['email' => $email, 'ip' => $ip, 'retry_after' => $retryAfter]);
-                return response()->json([
-                    'isSuccess' => false,
-                    'message' => 'Too many login attempts. Please wait ' . $retryAfter . ' seconds.',
-                    'retryAfter' => $retryAfter,
-                    'availableRetries' => 0
-                ], 429);
-            }
-        }
+        if (!$isLocal && $this->hasTooManyLoginAttempts($rateLimiterKey)) {
+            $retryAfter = Cache::get($rateLimiterKey . ':timer', self::RATE_LIMIT_TTL);
+            AppLogger::warning('Rate limit exceeded', ['email' => $email, 'ip' => $ip, 'retry_after' => $retryAfter]);
 
-        // Check if user exists and cache result
-        $user = Cache::remember('user_exists:' . md5($email), self::USER_CACHE_TTL, function () use ($email) {
-            return User::where('email', $email)
-                ->select('id', 'email', 'password', 'is_active', 'email_verified_at')
-                ->first();
-        });
-
-        if (!$user) {
-            if (!$this->isLocalEnvironment()) {
-                $this->incrementLoginAttempts($rateLimiterKey);
-            }
-            AppLogger::warning('Login failed: user not found', ['email' => $email, 'ip' => $ip]);
             return response()->json([
                 'isSuccess' => false,
-                'message' => 'Unauthorized',
-                'availableRetries' => $this->isLocalEnvironment() ? 'unlimited' : $this->retriesLeft($rateLimiterKey)
+                'message' => "Too many login attempts. Please wait {$retryAfter} seconds.",
+                'retryAfter' => $retryAfter,
+                'availableRetries' => 0,
+            ], 429);
+        }
+
+        // Single DB query (no need to cache raw user records with password hashes)
+        $user = User::where('email', $email)
+            ->select('id', 'email', 'password', 'is_active', 'email_verified_at')
+            ->first();
+
+        // Check user existence and password in one pass to avoid duplicate DB lookups
+        if (!$user || !Hash::check($password, $user->password)) {
+            if (!$isLocal) {
+                $this->incrementLoginAttempts($rateLimiterKey);
+            }
+            AppLogger::warning('Login failed: invalid credentials', ['email' => $email, 'ip' => $ip]);
+
+            return response()->json([
+                'isSuccess' => false,
+                'message' => 'Unauthorized - Invalid credentials',
+                'availableRetries' => $isLocal ? 'unlimited' : $this->retriesLeft($rateLimiterKey),
             ], 401);
         }
 
         if (isset($user->is_active) && !$user->is_active) {
             AppLogger::warning('Inactive account login attempt', ['email' => $email, 'user_id' => $user->id]);
-            return response()->json(['isSuccess' => false, 'message' => 'Account is not active'], 403);
-        }
 
-        if (!$this->isLocalEnvironment() && !$user->email_verified_at) {
-            AppLogger::warning('Unverified email login attempt', ['email' => $email, 'user_id' => $user->id]);
-            return response()->json(['isSuccess' => false, 'message' => 'Please verify your email before logging in'], 403);
-        }
-
-        // Attempt JWT login
-        if (!JWTAuth::attempt($credentials)) {
-            if (!$this->isLocalEnvironment()) {
-                $this->incrementLoginAttempts($rateLimiterKey);
-            }
-            Cache::forget('user_exists:' . md5($email));
-            AppLogger::warning('Invalid credentials', ['email' => $email, 'ip' => $ip]);
             return response()->json([
                 'isSuccess' => false,
-                'message' => 'Unauthorized - Invalid credentials',
-                'availableRetries' => $this->isLocalEnvironment() ? 'unlimited' : $this->retriesLeft($rateLimiterKey)
-            ], 401);
+                'message' => 'Account is not active',
+            ], 403);
         }
 
-        if (!$this->isLocalEnvironment()) {
+        if (!$isLocal && !$user->email_verified_at) {
+            AppLogger::warning('Unverified email login attempt', ['email' => $email, 'user_id' => $user->id]);
+
+            return response()->json([
+                'isSuccess' => false,
+                'message' => 'Please verify your email before logging in',
+            ], 403);
+        }
+
+        if (!$isLocal) {
             $this->clearLoginAttempts($rateLimiterKey);
         }
 
-        // Cache user info
-        Cache::put('auth_user:' . $user->id, [
-            'id' => $user->id,
-            'email' => $user->email,
-        ], self::USER_CACHE_TTL);
+        // Generate token directly from the already-fetched $user (0 extra DB queries, 0 extra Hash::check calls)
+        $token = JWTAuth::fromUser($user);
 
         AppLogger::info('Login successful', ['email' => $user->email, 'user_id' => $user->id]);
-
-        $endTime = microtime(true);
-        $this->logPerformance('login', $startTime, $endTime);
+        $this->logPerformance('login', $startTime, microtime(true));
 
         return response()->json([
             'isSuccess' => true,
             'authorisation' => [
-                'token' => JWTAuth::attempt($credentials),
+                'token' => $token,
                 'type' => 'bearer',
                 'expires_in' => JWTAuth::factory()->getTTL() * 60,
             ],
-            'environment' => app()->environment()
+            'environment' => app()->environment(),
         ]);
     }
 
@@ -312,36 +299,32 @@ class AuthController extends Controller {
     }
 
     /**
-     * Logout user
+     * Logout user and invalidate JWT token
      */
     public function logout(): JsonResponse {
         $startTime = microtime(true);
-        $user = JWTAuth::user();
-
-        if (!$user) {
-            AppLogger::warning('Logout attempt with no authenticated user');
-            return response()->json(['message' => 'No user to logout'], 400);
-        }
+        $userId = Auth::id(); // Reads user ID directly from token/guard without forcing a fresh DB query
 
         try {
-            Cache::forget('auth_user:' . $user->id);
-            Cache::forget('user_exists:' . md5($user->email));
-
             $token = JWTAuth::getToken();
             if ($token) {
                 JWTAuth::invalidate($token);
             }
         } catch (\Exception $e) {
-            AppLogger::warning('JWT invalidation error', ['error' => $e->getMessage()]);
+            // Token may already be expired or blacklisted—log and still complete logout cleanly
+            AppLogger::warning('JWT invalidation skipped during logout', [
+                'user_id' => $userId,
+                'error' => $e->getMessage(),
+            ]);
         }
 
-        JWTAuth::logout();
+        AppLogger::info('User logged out', ['user_id' => $userId]);
+        $this->logPerformance('logout', $startTime, microtime(true));
 
-        AppLogger::info('User logged out', ['user_id' => $user->id]);
-        $endTime = microtime(true);
-        $this->logPerformance('logout', $startTime, $endTime);
-
-        return response()->json(['message' => 'Successfully logged out']);
+        return response()->json([
+            'isSuccess' => true,
+            'message' => 'Successfully logged out',
+        ]);
     }
 
     /**
