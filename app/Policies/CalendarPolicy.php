@@ -1,53 +1,30 @@
 <?php
 
-declare(strict_types = 1);
+declare(strict_types=1);
 
 namespace App\Policies;
 
 use App\Models\Calendar;
 use App\Models\User;
-// Import HandlesAuthorization
-use Illuminate\Auth\Access\HandlesAuthorization;
 
-final class CalendarPolicy
+class CalendarPolicy
 {
-
-    use HandlesAuthorization;
-
- // Use the trait
-
-    /**
-     * Determine if the given calendar can be viewed by the user.
-     * // TODO: Add check for public calendars and user roles (e.g., admin).
-     */
-    public function view(User $user, Calendar $calendar)
+    public function view(User $user, Calendar $calendar): bool
     {
-        // TODO: Implement more robust authorization logic.
-        // Check if the user is the owner or has permission to view the calendar.
-        return $user->id === $calendar->user_id;
+        return (int) $user->id === (int) $calendar->user_id;
     }
 
-    /**
-     * Determine if the given calendar can be updated by the user.
-     * // TODO: Add check for user roles (e.g., admin, editor) and calendar sharing permissions.
-     */
-    public function update(User $user, Calendar $calendar)
+    public function update(User $user, Calendar $calendar): bool
     {
-        // TODO: Implement more robust authorization logic.
-        // Check if the user is the owner or has permission to update the calendar.
-        return $user->id === $calendar->user_id;
+        return (int) $user->id === (int) $calendar->user_id;
     }
 
-    /**
-     * Determine if the given calendar can be deleted by the user.
-     * // TODO: Add check for user roles (e.g., admin, owner) and cascade deletion if necessary.
-     */
-    public function delete(User $user, Calendar $calendar)
+    public function delete(User $user, Calendar $calendar): bool
     {
-        // TODO: Implement more robust authorization logic.
-        // Check if the user is the owner of the calendar.
-        return $user->id === $calendar->user_id;
+        return (int) $user->id === (int) $calendar->user_id;
     }
+}
+
 
     // TODO: Add a 'create' method to check if a user can create a calendar.
     // TODO: Add a 'restore' method to check if a user can restore a calendar (soft deletes).
@@ -63,5 +40,3 @@ final class CalendarPolicy
     // TODO: Consider using middleware to protect routes based on these policies.
     // TODO: Ensure proper error handling and logging for authorization failures.
     // TODO: Add unit tests to cover different user roles and permissions scenarios.
-
-}

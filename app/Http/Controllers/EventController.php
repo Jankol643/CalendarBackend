@@ -1,270 +1,169 @@
 <?php
 
+declare(strict_types=1);
+
 namespace App\Http\Controllers;
 
-use App\Models\Event;
 use App\Models\Calendar;
-use App\Models\Task;
-use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Auth;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Log;
-use Carbon\Carbon;
-use Illuminate\Database\Eloquent\ModelNotFoundException;
-use App\Services\ScheduleService;
-use App\Http\Controllers\Helpers\UploadException;
+use App\Models\Event;
 use App\Services\AppLogger;
-use App\Services\CsvImportService;
-use App\Services\FileHandler;
+use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Validation\ValidationException;
 
-class EventController extends Controller {
-    /**
-     * Helper method to validate event request data.
-     */
-    private function validateEventRequest(Request $request, $isUpdate = false) {
-        $rules = [
-            'title' => 'required|string',
-            'start_datetime' => 'required|date_format:Y-m-d\TH:i:s\Z',
-            'end_datetime' => [
-                'required',
-                'date_format:Y-m-d\TH:i:s\Z',
-                // For update, we'll add a custom validation for order
-            ],
-            'calendar_id' => 'required|exists:calendars,id',
-            'timezone' => 'required|string'
-        ];
+class EventController extends Controller
+{
+    private function validateEventRequest(Request $request, bool $isUpdate = false): array
+    {
+        $requiredRule = $isUpdate ? 'sometimes' : 'required';
 
-        if ($isUpdate) {
-            // For update, validation can be more flexible
-            $rules['start_datetime'] = 'sometimes|nullable|date_format:Y-m-d\TH:i:s\Z';
-            $rules['end_datetime'] = 'sometimes|nullable|date_format:Y-m-d\TH:i:s\Z|after_or_equal:start_datetime';
-        } else {
-            // For creation, validate that end_date is after start_date
-            $rules['end_datetime'] = 'required|date_format:Y-m-d\TH:i:s\Z|after:start_datetime';
-        }
+        $validated = $request->validate([
+            'title' => [$requiredRule, 'string', 'max:255'],
+            'start_datetime' => [$requiredRule, 'date'],
+            'end_datetime' => [$requiredRule, 'date'],
+            'timezone' => [$requiredRule, 'timezone', 'max:64'],
+            'description' => ['sometimes', 'nullable', 'string', 'max:2000'],
+            'location' => ['sometimes', 'nullable', 'string', 'max:255'],
+        ]);
 
-        // Additional optional fields
-        $rules['description'] = 'sometimes|nullable|string';
-        $rules['location'] = 'sometimes|nullable|string';
+        if (isset($validated['start_datetime'], $validated['end_datetime'])) {
+            $start = Carbon::parse($validated['start_datetime'])->utc();
+            $end = Carbon::parse($validated['end_datetime'])->utc();
 
-        $request->validate($rules);
-    }
-
-    /**
-     * Utility method to parse ISO8601 date strings into UTC Carbon instances.
-     */
-    private function parseDateTimeToUTC($datetimeStr) {
-        return Carbon::createFromFormat('Y-m-d\TH:i:s\Z', $datetimeStr, 'UTC')->setTimezone('UTC');
-    }
-
-    public function index($calendarId) {
-        AppLogger::debug('Entering EventController@index', ['calendarId' => $calendarId, 'user_id' => Auth::id()]);
-
-        try {
-            $calendar = Calendar::findOrFail($calendarId);
-            $this->authorize('view', $calendar);
-
-            // TODO: Implement pagination for large datasets
-            $events = Event::where('calendar_id', $calendar->id)->get();
-
-            AppLogger::info('Fetched events for calendar', ['calendar_id' => $calendar->id, 'event_count' => $events->count()]);
-            return response()->json($events);
-        } catch (ModelNotFoundException $e) {
-            AppLogger::warning('Calendar not found in EventController@index', ['calendarId' => $calendarId, 'user_id' => Auth::id()]);
-            return response()->json(['error' => 'Calendar not found.'], 404);
-        } catch (\Exception $e) {
-            AppLogger::error('Unexpected error in EventController@index', [
-                'error' => $e->getMessage(),
-                'user_id' => Auth::id(),
-                'stack' => $e->getTraceAsString()
-            ]);
-            return response()->json(['error' => 'An unexpected error occurred: ' . $e->getMessage()], 500);
-        }
-    }
-
-    public function store(Request $request) {
-        AppLogger::debug('Entering EventController@store', ['user_id' => Auth::id(), 'request_data' => $request->all()]);
-
-        $this->validateEventRequest($request);
-
-        DB::beginTransaction();
-        try {
-            $calendar = Calendar::findOrFail($request->input('calendar_id'));
-            $this->authorize('view', $calendar);
-
-            $timezone = $request->input('timezone');
-            // TODO: Validate that timezone is a valid timezone string
-            // TODO: Handle invalid timezone gracefully
-
-            $startDate = $this->parseDateTimeToUTC($request->input('start_datetime'));
-            $endDate = $this->parseDateTimeToUTC($request->input('end_datetime'));
-
-            if ($startDate->gt($endDate)) {
-                throw ValidationException::withMessages(['start_datetime' => 'Start date must be before or equal to end date.']);
+            if ($isUpdate ? $start->gt($end) : $start->gte($end)) {
+                throw ValidationException::withMessages([
+                    'end_datetime' => ['The end datetime must be after the start datetime.'],
+                ]);
             }
-
-            $event = Event::create([
-                'title' => $request->input('title'),
-                'description' => $request->input('description', null),
-                'location' => $request->input('location', null),
-                'start_datetime' => $startDate,
-                'end_datetime' => $endDate,
-                'timezone' => $timezone,
-                'calendar_id' => $calendar->id
-            ]);
-
-            // TODO: Check for overlapping events before creation
-
-            DB::commit();
-            AppLogger::info('Event created successfully', ['event_id' => $event->id, 'user_id' => Auth::id()]);
-            return response()->json($event, 201);
-        } catch (ModelNotFoundException $e) {
-            DB::rollBack();
-            AppLogger::warning('Calendar not found in EventController@store', ['calendar_id' => $request->input('calendar_id'), 'user_id' => Auth::id()]);
-            return response()->json(['error' => 'Calendar not found.'], 404);
-        } catch (\Exception $e) {
-            DB::rollBack();
-            AppLogger::error('Error creating event in EventController@store', [
-                'error' => $e->getMessage(),
-                'user_id' => Auth::id(),
-                'stack' => $e->getTraceAsString()
-            ]);
-            return response()->json(['error' => 'An unexpected error occurred: ' . $e->getMessage()], 500);
         }
+
+        return $validated;
     }
 
-    public function show($calendarId, $id) {
-        AppLogger::debug('Entering EventController@show', ['calendarId' => $calendarId, 'eventId' => $id, 'user_id' => Auth::id()]);
+    public function index(Request $request, Calendar $calendar): JsonResponse
+    {
+        Gate::authorize('view', $calendar);
 
-        try {
-            $calendar = Calendar::findOrFail($calendarId);
-            // TODO: Verify user has permission to view this calendar
-            $this->authorize('view', $calendar);
+        $events = $calendar->events()->orderBy('start_datetime')->get();
 
-            $event = Event::where('calendar_id', $calendar->id)->findOrFail($id);
+        AppLogger::info('Fetched events for calendar', [
+            'calendar_id' => $calendar->id,
+            'event_count' => $events->count(),
+            'user_id' => $request->user()->id,
+        ]);
 
-            // TODO: Validate event belongs to calendar explicitly
-            // TODO: Validate event ID format if necessary
+        return response()->json($events);
+    }
 
-            $userTimezone = Auth::user()->timezone ?? 'UTC';
+    public function store(Request $request, Calendar $calendar): JsonResponse
+    {
+        Gate::authorize('update', $calendar);
 
-            // TODO: Use consistent date attribute names, e.g., 'start_datetime' instead of 'start_date'
-            $startDate = Carbon::createFromFormat('Y-m-d H:i:s', $event->start_date, 'UTC')
+        $validated = $this->validateEventRequest($request);
+
+        $event = DB::transaction(static function () use ($validated, $calendar): Event {
+            return $calendar->events()->create([
+                'title' => trim(strip_tags($validated['title'])),
+                'description' => isset($validated['description']) ? strip_tags($validated['description']) : null,
+                'location' => isset($validated['location']) ? strip_tags($validated['location']) : null,
+                'start_datetime' => Carbon::parse($validated['start_datetime'])->utc(),
+                'end_datetime' => Carbon::parse($validated['end_datetime'])->utc(),
+                'timezone' => $validated['timezone'],
+            ]);
+        });
+
+        AppLogger::info('Event created successfully', [
+            'event_id' => $event->id,
+            'calendar_id' => $calendar->id,
+            'user_id' => $request->user()->id,
+        ]);
+
+        return response()->json($event, 201);
+    }
+
+    public function show(Request $request, Calendar $calendar, Event $event): JsonResponse
+    {
+        Gate::authorize('view', $calendar);
+
+        $userTimezone = $request->user()->timezone ?? $event->timezone ?? 'UTC';
+
+        return response()->json([
+            'id' => $event->id,
+            'calendar_id' => $event->calendar_id,
+            'title' => $event->title,
+            'start_datetime' => Carbon::parse($event->start_datetime, 'UTC')
                 ->setTimezone($userTimezone)
-                ->format('Y-m-d\TH:i:s\Z');
-            $endDate = Carbon::createFromFormat('Y-m-d H:i:s', $event->end_date, 'UTC')
+                ->format('Y-m-d\TH:i:s\Z'),
+            'end_datetime' => Carbon::parse($event->end_datetime, 'UTC')
                 ->setTimezone($userTimezone)
-                ->format('Y-m-d\TH:i:s\Z');
-
-            AppLogger::info('Event retrieved', ['event_id' => $event->id, 'user_id' => Auth::id()]);
-            return response()->json([
-                'id' => $event->id,
-                'title' => $event->title,
-                'start_date' => $startDate,
-                'end_date' => $endDate,
-                'location' => $event->location,
-                'description' => $event->description,
-                'timezone' => $event->timezone,
-            ]);
-        } catch (ModelNotFoundException $e) {
-            AppLogger::warning('Event or Calendar not found in EventController@show', ['calendarId' => $calendarId, 'eventId' => $id, 'user_id' => Auth::id()]);
-            return response()->json(['error' => 'Event or Calendar not found.'], 404);
-        } catch (\Exception $e) {
-            AppLogger::error('Unexpected error in EventController@show', [
-                'error' => $e->getMessage(),
-                'user_id' => Auth::id(),
-                'stack' => $e->getTraceAsString()
-            ]);
-            return response()->json(['error' => 'An unexpected error occurred: ' . $e->getMessage()], 500);
-        }
+                ->format('Y-m-d\TH:i:s\Z'),
+            'location' => $event->location,
+            'description' => $event->description,
+            'timezone' => $event->timezone,
+        ]);
     }
 
-    public function update(Request $request, $calendarId, $id) {
-        AppLogger::debug('Entering EventController@update', ['calendarId' => $calendarId, 'eventId' => $id, 'user_id' => Auth::id()]);
+    public function update(Request $request, Calendar $calendar, Event $event): JsonResponse
+    {
+        Gate::authorize('update', $calendar);
 
-        $this->validateEventRequest($request, true);
+        $validated = $this->validateEventRequest($request, true);
 
-        DB::beginTransaction();
-        try {
-            $calendar = Calendar::findOrFail($calendarId);
-            // TODO: Confirm user has permission to update this calendar
-            $this->authorize('view', $calendar);
-
-            $event = Event::where('calendar_id', $calendar->id)->findOrFail($id);
-
-            $data = $request->all();
-
-            if (isset($data['start_datetime'])) {
-                $data['start_date'] = $this->parseDateTimeToUTC($data['start_datetime']);
-                unset($data['start_datetime']);
-            }
-
-            if (isset($data['end_datetime'])) {
-                $data['end_date'] = $this->parseDateTimeToUTC($data['end_datetime']);
-                unset($data['end_datetime']);
-            }
-
-            // TODO: Validate that start_date <= end_date after update
-            if (isset($data['start_date']) && isset($data['end_date'])) {
-                if ($data['start_date']->gt($data['end_date'])) {
-                    throw ValidationException::withMessages(['start_datetime' => 'Start date must be before or equal to end date.']);
-                }
-            }
-
-            // TODO: Whitelist fields that can be updated
-            $allowedFields = ['title', 'description', 'location', 'start_date', 'end_date', 'timezone'];
-            $updateData = array_intersect_key($data, array_flip($allowedFields));
-
-            $event->update($updateData);
-
-            // TODO: Check for overlapping events after update
-
-            DB::commit();
-            AppLogger::info('Event updated successfully', ['event_id' => $event->id, 'user_id' => Auth::id()]);
-            return response()->json($event);
-        } catch (ModelNotFoundException $e) {
-            DB::rollBack();
-            AppLogger::warning('Event or Calendar not found in EventController@update', ['calendarId' => $calendarId, 'eventId' => $id, 'user_id' => Auth::id()]);
-            return response()->json(['error' => 'Event or Calendar not found.'], 404);
-        } catch (\Exception $e) {
-            DB::rollBack();
-            AppLogger::error('Error updating event in EventController@update', [
-                'error' => $e->getMessage(),
-                'user_id' => Auth::id(),
-                'stack' => $e->getTraceAsString()
-            ]);
-            return response()->json(['error' => 'An unexpected error occurred: ' . $e->getMessage()], 500);
+        if (isset($validated['title'])) {
+            $validated['title'] = trim(strip_tags($validated['title']));
         }
+
+        if (array_key_exists('description', $validated) && $validated['description'] !== null) {
+            $validated['description'] = strip_tags($validated['description']);
+        }
+
+        if (array_key_exists('location', $validated) && $validated['location'] !== null) {
+            $validated['location'] = strip_tags($validated['location']);
+        }
+
+        if (isset($validated['start_datetime'])) {
+            $validated['start_datetime'] = Carbon::parse($validated['start_datetime'])->utc();
+        }
+
+        if (isset($validated['end_datetime'])) {
+            $validated['end_datetime'] = Carbon::parse($validated['end_datetime'])->utc();
+        }
+
+        $finalStart = $validated['start_datetime'] ?? Carbon::parse($event->start_datetime)->utc();
+        $finalEnd = $validated['end_datetime'] ?? Carbon::parse($event->end_datetime)->utc();
+
+        if ($finalStart->gt($finalEnd)) {
+            throw ValidationException::withMessages([
+                'end_datetime' => ['The end datetime must be after the start datetime.'],
+            ]);
+        }
+
+        DB::transaction(static fn () => $event->update($validated));
+
+        AppLogger::info('Event updated successfully', [
+            'event_id' => $event->id,
+            'calendar_id' => $calendar->id,
+            'user_id' => $request->user()->id,
+        ]);
+
+        return response()->json($event);
     }
 
-    public function destroy($calendarId, $id) {
-        AppLogger::debug('Entering EventController@destroy', ['calendarId' => $calendarId, 'eventId' => $id, 'user_id' => Auth::id()]);
+    public function destroy(Request $request, Calendar $calendar, Event $event): JsonResponse
+    {
+        Gate::authorize('update', $calendar);
 
-        DB::beginTransaction();
-        try {
-            $calendar = Calendar::findOrFail($calendarId);
-            $this->authorize('delete', $calendar);
+        DB::transaction(static fn () => $event->delete());
 
-            $event = Event::where('calendar_id', $calendar->id)->findOrFail($id);
-            $event->delete();
+        AppLogger::info('Event deleted', [
+            'event_id' => $event->id,
+            'calendar_id' => $calendar->id,
+            'user_id' => $request->user()->id,
+        ]);
 
-            DB::commit();
-            AppLogger::info('Event deleted', ['event_id' => $event->id, 'user_id' => Auth::id()]);
-            return response()->json(null, 204);
-        } catch (ModelNotFoundException $e) {
-            DB::rollBack();
-            AppLogger::warning('Event or Calendar not found in EventController@destroy', ['calendarId' => $calendarId, 'eventId' => $id, 'user_id' => Auth::id()]);
-            return response()->json(['error' => 'Event or Calendar not found.'], 404);
-        } catch (\Exception $e) {
-            DB::rollBack();
-            AppLogger::error('Error deleting event in EventController@destroy', [
-                'error' => $e->getMessage(),
-                'user_id' => Auth::id(),
-                'stack' => $e->getTraceAsString()
-            ]);
-            return response()->json(['error' => 'An unexpected error occurred: ' . $e->getMessage()], 500);
-        }
+        return response()->json(null, 204);
     }
 }

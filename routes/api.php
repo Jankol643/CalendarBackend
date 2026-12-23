@@ -25,50 +25,38 @@ use Illuminate\Support\Facades\Route;
 |
 */
 
-Route::middleware(['api', 'auth.jwt'])->group(static function (): void {
-    Route::get('/calendars', [CalendarController::class, 'index']);
-    Route::post('/calendars', [CalendarController::class, 'store']);
-    Route::get('/calendars/{id}', [CalendarController::class, 'show']);
-    Route::put('/calendars/{id}', [CalendarController::class, 'update']);
-    Route::delete('/calendars/{id}', [CalendarController::class, 'destroy']);
+Route::middleware('auth:sanctum')->group(static function (): void {
+    // Core Calendar CRUD (/api/calendars, /api/calendars/{calendar})
+    Route::apiResource('calendars', CalendarController::class);
 
-    // Events routes
-    Route::prefix('/calendars/{calendarId}/events')->group(static function (): void {
-        Route::get('/', [EventController::class, 'index']);
-        Route::post('/', [EventController::class, 'store']);
-        Route::get('/{id}', [EventController::class, 'show']);
-        Route::put('/{id}', [EventController::class, 'update']);
-        Route::delete('/{id}', [EventController::class, 'destroy']);
+    // Nested Events & Tasks (automatically scopes child models to the parent {calendar})
+    Route::apiResource('calendars.events', EventController::class)->scoped();
+    Route::apiResource('calendars.tasks', TaskController::class)->scoped();
+
+    // Scheduled Tasks (moved inside auth:sanctum for security)
+    Route::prefix('calendars/{calendar}/scheduled-tasks')->group(static function (): void {
+        Route::get('/', [ScheduledTaskController::class, 'getAll']);
+        Route::get('/by-upload', [ScheduledTaskController::class, 'getByUploadId']);
+        Route::get('/by-date-range', [ScheduledTaskController::class, 'getByDateRange']);
     });
 
-    // Tasks routes
-    Route::prefix('/calendars/{calendarId}/tasks')->group(static function (): void {
-        Route::get('/', [TaskController::class, 'index']);
-        Route::post('/', [TaskController::class, 'store']);
-        Route::get('/{id}', [TaskController::class, 'show']);
-        Route::put('/{id}', [TaskController::class, 'update']);
-        Route::delete('/{id}', [TaskController::class, 'destroy']);
-    });
-
+    // Scheduling, Import & Export
     Route::get('/schedule', [ScheduleService::class, 'schedule']);
-    Route::post('/CSVInput', [CsvImportController::class, 'readFromCSV']);
+    Route::post('/csv-import', [CsvImportController::class, 'readFromCSV']);
     Route::get('/export', [ExportService::class, 'exportEntries']);
-});
-Route::prefix('/calendars/{calendarId}/scheduled-tasks')->group(function () {
-    Route::get('/', [ScheduledTaskController::class, 'getAll']);
-    Route::get('/by-upload', [ScheduledTaskController::class, 'getByUploadId']);
-    Route::get('/by-date-range', [ScheduledTaskController::class, 'getByDateRange']);
+
+    // Auth session endpoints
+    Route::prefix('auth')->group(static function (): void {
+        Route::post('/logout', [AuthController::class, 'logout']);
+        Route::get('/me', [AuthController::class, 'me']);
+    });
 });
 
 // Authentication routes
-Route::group(['prefix' => 'auth'], static function (): void {
+Route::prefix('auth')->group(static function (): void {
     Route::post('/login', [AuthController::class, 'login']);
     Route::post('/google', [GoogleAuthController::class, 'login']);
-    Route::post('/logout', [AuthController::class, 'logout']);
     Route::post('/register', [AuthController::class, 'register']);
-    Route::post('/refresh', [AuthController::class, 'refresh']);
-    Route::get('/me', [AuthController::class, 'me']);
 });
 
 Route::get('/timezones', [TimezoneController::class, 'getTimezones']);
-Route::options('/api/CSVInput', static fn() => response()->json(['status' => 'OK']));

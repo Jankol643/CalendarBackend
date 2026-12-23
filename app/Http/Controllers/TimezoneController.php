@@ -1,73 +1,58 @@
 <?php
 
+declare(strict_types=1);
+
 namespace App\Http\Controllers;
 
+use DateTimeImmutable;
 use DateTimeZone;
 use Illuminate\Http\JsonResponse;
+use Illuminate\Support\Facades\Cache;
+use Throwable;
 
-class TimezoneController extends Controller {
-    public function getTimezones(): JsonResponse {
-        $timezones = [];
+final class TimezoneController extends Controller
+{
+    private const CACHE_KEY = 'app:timezones:list';
+    private const CACHE_TTL_SECONDS = 86400; // 24 hours
 
-        // Retrieve list of identifiers
-        $identifiers = DateTimeZone::listIdentifiers();
+    public function getTimezones(): JsonResponse
+    {
+        $timezones = Cache::remember(self::CACHE_KEY, self::CACHE_TTL_SECONDS, static function (): array {
+            $now = new DateTimeImmutable('now');
+            $items = [];
 
-        foreach ($identifiers as $timezoneIdentifier) {
-            // Validate timezone identifier
-            if (!in_array($timezoneIdentifier, DateTimeZone::listIdentifiers())) {
-                continue; // TODO: Log invalid timezone if necessary
+            foreach (DateTimeZone::listIdentifiers() as $identifier) {
+                try {
+                    $dateTime = $now->setTimezone(new DateTimeZone($identifier));
+                } catch (Throwable) {
+                    continue;
+                }
+
+                $offsetSeconds = $dateTime->getOffset();
+                $hours = intdiv($offsetSeconds, 3600);
+                $minutes = intdiv(abs($offsetSeconds % 3600), 60);
+                $sign = $offsetSeconds >= 0 ? '+' : '-';
+
+                $items[] = [
+                    'name' => $identifier,
+                    'utcOffset' => sprintf('GMT%s%02d:%02d', $sign, abs($hours), $minutes),
+                    'abbreviation' => $dateTime->format('T'),
+                    '_offsetSeconds' => $offsetSeconds,
+                ];
             }
 
-            try {
-                // Create DateTime object for current time in the timezone
-                $dateTime = new \DateTime('now', new DateTimeZone($timezoneIdentifier));
-            } catch (\Exception $e) {
-                // TODO: Handle exceptions, possibly log and skip
-                continue;
-            }
+            usort($items, static fn (array $a, array $b): int =>
+                ($a['_offsetSeconds'] <=> $b['_offsetSeconds']) ?: strcmp($a['name'], $b['name'])
+            );
 
-            // Get the offset in seconds
-            $offsetSeconds = $dateTime->getOffset();
-
-            // Calculate hours and minutes
-            $hours = intdiv($offsetSeconds, 3600);
-            $minutes = abs(($offsetSeconds % 3600) / 60); // cast to int
-
-            // Format offset with correct sign
-            $sign = $offsetSeconds >= 0 ? '+' : '-';
-
-            // Zero-pad hours and minutes
-            $formattedOffset = sprintf('GMT%s%02d:%02d', $sign, abs($hours), $minutes);
-
-            // Optional: get abbreviation (like EST, PST)
-            $abbreviation = $dateTime->format('T');
-
-            // Add to list
-            $timezones[] = [
-                'name' => $timezoneIdentifier,
-                'utcOffset' => $formattedOffset,
-                'abbreviation' => $abbreviation, // TODO: Decide if needed
-                // 'isDst' => $dateTime->format('I') == '1', // DST indicator if needed
-            ];
-        }
-
-        // Sort by offset (numeric), then by name
-        usort($timezones, function ($a, $b) {
-            // Extract numeric offset for comparison
-            preg_match('/GMT([+-])(\d{2}):(\d{2})/', $a['utcOffset'], $aMatch);
-            preg_match('/GMT([+-])(\d{2}):(\d{2})/', $b['utcOffset'], $bMatch);
-
-            $aOffset = ($aMatch[1] === '+' ? 1 : -1) * (int)$aMatch[2] * 3600 + (int)$aMatch[3] * 60;
-            $bOffset = ($bMatch[1] === '+' ? 1 : -1) * (int)$bMatch[2] * 3600 + (int)$bMatch[3] * 60;
-
-            if ($aOffset === $bOffset) {
-                return strcmp($a['name'], $b['name']);
-            }
-            return $aOffset <=> $bOffset;
+            return array_map(static fn (array $item): array => [
+                'name' => $item['name'],
+                'utcOffset' => $item['utcOffset'],
+                'abbreviation' => $item['abbreviation'],
+            ], $items);
         });
 
-        // TODO: Optionally, cache results for performance if needed
-
-        return response()->json($timezones);
+        return response()->json($timezones)
+            ->header('Cache-Control', 'public, max-age=86400');
     }
 }

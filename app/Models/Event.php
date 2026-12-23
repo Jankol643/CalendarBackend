@@ -1,28 +1,21 @@
 <?php
 
+declare(strict_types=1);
+
 namespace App\Models;
 
+use App\Contracts\CalendarItemInterface;
+use App\Models\Concerns\HasPolymorphicOwner;
+use Carbon\CarbonInterface;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
-use Carbon\Carbon;
-use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Log;
-use DateTime;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasOne;
+use Illuminate\Database\Eloquent\SoftDeletes;
 
-/**
- * Class Event
- *
- * @package App\Models
- *
- * @property int $id
- * @property string $title
- * @property string $description
- * @property \DateTime $start_date
- * @property \DateTime $end_date
- * @property bool $all_day
- */
-class Event extends Model {
-    protected $table = 'events';
-    protected $primaryKey = 'id'; // default
+final class Event extends Model implements CalendarItemInterface
+{
+    use HasFactory, SoftDeletes, HasPolymorphicOwner;
 
     protected $fillable = [
         'title',
@@ -33,7 +26,9 @@ class Event extends Model {
         'all_day',
         'location',
         'calendar_id',
-        'uploaded'
+        'uploaded',
+        'owner_type',
+        'owner_id',
     ];
 
     protected $casts = [
@@ -42,35 +37,59 @@ class Event extends Model {
         'all_day' => 'boolean',
     ];
 
-    public function location() {
+    public function locationRelation(): HasOne
+    {
         return $this->hasOne(Location::class);
     }
 
-    public function calendar() {
+    public function calendar(): BelongsTo
+    {
         return $this->belongsTo(Calendar::class);
     }
 
-    public static function get_by_user($user_id) {
-        return self::where('user_id', $user_id)->get();
+    /*
+    |--------------------------------------------------------------------------
+    | CalendarItemInterface Implementation
+    |--------------------------------------------------------------------------
+    */
+
+    public function getCalendarId(): string
+    {
+        return "event_{$this->id}";
     }
 
-    public static function get_all() {
-        return self::all();
+    public function getCalendarTitle(): string
+    {
+        return $this->title;
     }
 
-    public static function getDateFields(): array {
-        return array_keys(array_filter(self::$casts, function ($castType, $field) {
-            return $castType === 'datetime';
-        }, ARRAY_FILTER_USE_BOTH));
+    public function getCalendarStart(): ?CarbonInterface
+    {
+        return $this->start_datetime;
     }
 
-    public static function getValidationRules(): array {
-        $rules = [
-            'title' => 'required',
-            'start_datetime' => 'required',
-            'end_datetime' => 'required',
-            'calendar_id' => 'required'
+    public function getCalendarEnd(): ?CarbonInterface
+    {
+        return $this->end_datetime;
+    }
+
+    public function isAllDay(): bool
+    {
+        return $this->all_day;
+    }
+
+    public function getCalendarColor(): ?string
+    {
+        return null;
+    }
+
+    public function getCalendarExtendedProps(): array
+    {
+        return [
+            'type' => 'event',
+            'raw_id' => $this->id,
+            'description' => $this->description,
+            'location' => $this->location,
         ];
-        return $rules;
     }
 }

@@ -49,3 +49,4 @@ yarn-error.log
 node_modules
 components/
 .DS_Store
+.tools

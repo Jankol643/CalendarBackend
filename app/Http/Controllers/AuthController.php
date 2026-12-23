@@ -2,54 +2,52 @@
 
 namespace App\Http\Controllers;
 
-use Illuminate\Http\JsonResponse;
-use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Auth;
-use Illuminate\Support\Facades\Log;
 use App\Models\User;
 use App\Services\AppLogger;
-use Illuminate\Support\Facades\Hash;
-use Illuminate\Support\Facades\Validator;
-use PHPOpenSourceSaver\JWTAuth\Facades\JWTAuth;
-use Symfony\Component\HttpKernel\Exception\HttpException;
 use Illuminate\Auth\Events\Registered;
-use Illuminate\Support\Facades\Mail;
-use Illuminate\Support\Str;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Routing\Controllers\HasMiddleware;
+use Illuminate\Routing\Controllers\Middleware;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Str;
+use Symfony\Component\HttpKernel\Exception\HttpException;
 
-class AuthController extends Controller {
-    // Cache TTLs
+class AuthController extends Controller implements HasMiddleware
+{
     private const USER_CACHE_TTL = 300; // 5 minutes
-    private const RATE_LIMIT_TTL = 60; // 1 minute
-
-    // Max login attempts
+    private const RATE_LIMIT_TTL = 60;  // 1 minute
     private const MAX_LOGIN_ATTEMPTS = 10;
 
-    // Middleware to apply rate limiting based on environment
-    public function __construct() {
-        $this->middleware('auth:api', ['except' => ['login', 'register']]);
+    public static function middleware(): array
+    {
+        $isLocal = in_array(app()->environment(), ['local', 'testing'], true);
 
-        if ($this->isLocalEnvironment()) {
-            AppLogger::info('Running in local environment - relaxed rate limits');
-            $this->middleware('throttle:30,1')->only(['login', 'register']);
-        } else {
-            $this->middleware('throttle:' . self::MAX_LOGIN_ATTEMPTS . ',' . self::RATE_LIMIT_TTL)->only('login');
-            $this->middleware('throttle:10,1')->only('register');
+        if ($isLocal) {
+            return [
+                new Middleware('auth:sanctum', except: ['login', 'register']),
+                new Middleware('throttle:30,1', only: ['login', 'register']),
+            ];
         }
+
+        return [
+            new Middleware('auth:sanctum', except: ['login', 'register']),
+            new Middleware('throttle:' . self::MAX_LOGIN_ATTEMPTS . ',' . self::RATE_LIMIT_TTL, only: ['login']),
+            new Middleware('throttle:10,1', only: ['register']),
+        ];
     }
 
-    /**
-     * Determine if current environment is local or testing
-     */
-    private function isLocalEnvironment(): bool {
+    private function isLocalEnvironment(): bool
+    {
         return in_array(app()->environment(), ['local', 'testing']);
     }
 
-    /**
-     * Log performance metrics
-     */
-    private function logPerformance(string $methodName, float $startTime, float $endTime): void {
+    private function logPerformance(string $methodName, float $startTime, float $endTime): void
+    {
         $executionTimeMs = ($endTime - $startTime) * 1000;
         $thresholdMs = $this->isLocalEnvironment() ? 2000 : 1000;
 
@@ -60,10 +58,8 @@ class AuthController extends Controller {
         }
     }
 
-    /**
-     * Register a new user
-     */
-    public function register(Request $request): JsonResponse {
+    public function register(Request $request): JsonResponse
+    {
         $startTime = microtime(true);
         AppLogger::info('Registration started', ['ip' => $request->ip()]);
 
@@ -89,11 +85,12 @@ class AuthController extends Controller {
             AppLogger::warning('Registration validation failed', [
                 'errors' => $validator->errors()->all(),
                 'ip' => $request->ip(),
-                'email' => $request->input('email')
+                'email' => $request->input('email'),
             ]);
+
             return response()->json([
                 'isSuccess' => false,
-                'error_message' => $validator->errors()
+                'error_message' => $validator->errors(),
             ], 422);
         }
 
@@ -111,10 +108,8 @@ class AuthController extends Controller {
             ]);
 
             if (!$this->isLocalEnvironment()) {
-                // Queue verification email
                 // Mail::to($user->email)->queue(new VerifyEmail($user));
             } else {
-                // Auto-activate in local
                 $user->update([
                     'is_active' => true,
                     'email_verified_at' => now(),
@@ -133,46 +128,42 @@ class AuthController extends Controller {
                 'error' => $e->getMessage(),
                 'trace' => $e->getTraceAsString(),
                 'email' => $email,
-                'ip' => $request->ip()
+                'ip' => $request->ip(),
             ]);
+
             return response()->json([
                 'isSuccess' => false,
                 'error_message' => $this->isLocalEnvironment()
                     ? 'Registration failed: ' . $e->getMessage()
-                    : 'Registration failed'
+                    : 'Registration failed',
             ], 500);
         }
 
         AppLogger::info('User registered successfully', [
             'email' => $user->email,
             'user_id' => $user->id,
-            'environment' => app()->environment()
+            'environment' => app()->environment(),
         ]);
 
-        $endTime = microtime(true);
-        $this->logPerformance('register', $startTime, $endTime);
+        $this->logPerformance('register', $startTime, microtime(true));
 
         return response()->json([
             'message' => $this->isLocalEnvironment()
                 ? 'User registered successfully. Account auto-activated for local testing.'
                 : 'User registered successfully. Please verify your email.',
             'user_id' => $user->id,
-            'auto_activated' => $this->isLocalEnvironment()
+            'auto_activated' => $this->isLocalEnvironment(),
         ], 201);
     }
 
-    /**
-     * Login user and generate JWT token
-     */
-    /**
-     * Login user and generate JWT token
-     */
-    public function login(Request $request): JsonResponse {
+    public function login(Request $request): JsonResponse
+    {
         $startTime = microtime(true);
         $isLocal = $this->isLocalEnvironment();
         $ip = $request->ip();
 
         $this->validateLogin($request);
+        $tValidation = microtime(true);
 
         $email = $request->input('email');
         $password = $request->input('password');
@@ -190,12 +181,11 @@ class AuthController extends Controller {
             ], 429);
         }
 
-        // Single DB query (no need to cache raw user records with password hashes)
         $user = User::where('email', $email)
             ->select('id', 'email', 'password', 'is_active', 'email_verified_at')
             ->first();
+        $tDbQuery = microtime(true);
 
-        // Check user existence and password in one pass to avoid duplicate DB lookups
         if (!$user || !Hash::check($password, $user->password)) {
             if (!$isLocal) {
                 $this->incrementLoginAttempts($rateLimiterKey);
@@ -208,6 +198,7 @@ class AuthController extends Controller {
                 'availableRetries' => $isLocal ? 'unlimited' : $this->retriesLeft($rateLimiterKey),
             ], 401);
         }
+        $tHashCheck = microtime(true);
 
         if (isset($user->is_active) && !$user->is_active) {
             AppLogger::warning('Inactive account login attempt', ['email' => $email, 'user_id' => $user->id]);
@@ -231,27 +222,39 @@ class AuthController extends Controller {
             $this->clearLoginAttempts($rateLimiterKey);
         }
 
-        // Generate token directly from the already-fetched $user (0 extra DB queries, 0 extra Hash::check calls)
-        $token = JWTAuth::fromUser($user);
+        Auth::guard('web')->login($user, (bool) $request->boolean('remember'));
+        if ($request->hasSession()) {
+            $request->session()->regenerate();
+        }
+        $tSessionStart = microtime(true);
+
+        if ($isLocal) {
+            AppLogger::debug('Login timing breakdown (ms)', [
+                'validation'    => round(($tValidation - $startTime) * 1000, 2),
+                'db_query'      => round(($tDbQuery - $tValidation) * 1000, 2),
+                'hash_check'    => round(($tHashCheck - $tDbQuery) * 1000, 2),
+                'session_start' => round(($tSessionStart - $tHashCheck) * 1000, 2),
+            ]);
+        }
 
         AppLogger::info('Login successful', ['email' => $user->email, 'user_id' => $user->id]);
         $this->logPerformance('login', $startTime, microtime(true));
 
         return response()->json([
             'isSuccess' => true,
-            'authorisation' => [
-                'token' => $token,
-                'type' => 'bearer',
-                'expires_in' => JWTAuth::factory()->getTTL() * 60,
+            'user' => [
+                'id' => $user->id,
+                'email' => $user->email,
             ],
             'environment' => app()->environment(),
         ]);
     }
 
-    private function validateLogin(Request $request): void {
+    private function validateLogin(Request $request): void
+    {
         $rules = [
             'email' => 'required|email|max:255',
-            'password' => $this->isLocalEnvironment() ? 'required|string|min:6' : 'required|string|min:8'
+            'password' => $this->isLocalEnvironment() ? 'required|string|min:6' : 'required|string|min:8',
         ];
 
         $validator = Validator::make($request->all(), $rules);
@@ -260,23 +263,20 @@ class AuthController extends Controller {
                 'errors' => $validator->errors()->all(),
                 'email' => $request->input('email'),
                 'ip' => $request->ip(),
-                'environment' => app()->environment()
+                'environment' => app()->environment(),
             ]);
             throw new HttpException(400, json_encode([
                 'isSuccess' => false,
-                'error_message' => $validator->errors()
+                'error_message' => $validator->errors(),
             ]));
         }
     }
 
-    /**
-     * Get current authenticated user
-     */
-    public function me(): JsonResponse {
+    public function me(Request $request): JsonResponse
+    {
         $startTime = microtime(true);
-        AppLogger::debug('Fetching current user');
+        $user = $request->user();
 
-        $user = JWTAuth::user();
         if (!$user) {
             AppLogger::warning('Unauthorized access to /me');
             throw new HttpException(401, 'Unauthorized');
@@ -286,36 +286,29 @@ class AuthController extends Controller {
             return [
                 'id' => $user->id,
                 'email' => $user->email,
-                // Add more user fields here if needed
             ];
         });
 
         AppLogger::info('User profile retrieved', ['user_id' => $user->id]);
-
-        $endTime = microtime(true);
-        $this->logPerformance('me', $startTime, $endTime);
+        $this->logPerformance('me', $startTime, microtime(true));
 
         return response()->json($userData);
     }
 
-    /**
-     * Logout user and invalidate JWT token
-     */
-    public function logout(): JsonResponse {
+    public function logout(Request $request): JsonResponse
+    {
         $startTime = microtime(true);
-        $userId = Auth::id(); // Reads user ID directly from token/guard without forcing a fresh DB query
+        $userId = Auth::id();
 
-        try {
-            $token = JWTAuth::getToken();
-            if ($token) {
-                JWTAuth::invalidate($token);
-            }
-        } catch (\Exception $e) {
-            // Token may already be expired or blacklisted—log and still complete logout cleanly
-            AppLogger::warning('JWT invalidation skipped during logout', [
-                'user_id' => $userId,
-                'error' => $e->getMessage(),
-            ]);
+        if ($userId) {
+            Cache::forget('auth_user:' . $userId);
+        }
+
+        Auth::guard('web')->logout();
+
+        if ($request->hasSession()) {
+            $request->session()->invalidate();
+            $request->session()->regenerateToken();
         }
 
         AppLogger::info('User logged out', ['user_id' => $userId]);
@@ -327,60 +320,16 @@ class AuthController extends Controller {
         ]);
     }
 
-    /**
-     * Refresh JWT token
-     */
-    public function refresh(): JsonResponse {
-        $startTime = microtime(true);
-        AppLogger::debug('Token refresh attempt');
-
-        try {
-            $newToken = JWTAuth::refresh();
-        } catch (\Exception $e) {
-            AppLogger::error('Token refresh failed', [
-                'error' => $e->getMessage(),
-                'trace' => $e->getTraceAsString()
-            ]);
-            return response()->json(['isSuccess' => false, 'message' => 'Token refresh failed'], 401);
-        }
-
-        $user = JWTAuth::user();
-        if ($user) {
-            Cache::put('auth_user:' . $user->id, [
-                'id' => $user->id,
-                'email' => $user->email,
-            ], self::USER_CACHE_TTL);
-            AppLogger::info('Token refreshed', ['user_id' => $user->id]);
-        }
-
-        $endTime = microtime(true);
-        $this->logPerformance('refresh', $startTime, $endTime);
-
-        return response()->json([
-            'isSuccess' => true,
-            'authorisation' => [
-                'token' => $newToken,
-                'type' => 'bearer',
-                'expires_in' => JWTAuth::factory()->getTTL() * 60,
-            ],
-        ]);
+    private function hasTooManyLoginAttempts(string $key): bool
+    {
+        return !$this->isLocalEnvironment() && Cache::get($key, 0) >= self::MAX_LOGIN_ATTEMPTS;
     }
 
-    /**
-     * Rate limiting helpers
-     */
-    private function hasTooManyLoginAttempts(string $key): bool {
-        if ($this->isLocalEnvironment()) {
-            return false;
-        }
-        return Cache::get($key, 0) >= self::MAX_LOGIN_ATTEMPTS;
-    }
-
-    private function incrementLoginAttempts(string $key): void {
+    private function incrementLoginAttempts(string $key): void
+    {
         if ($this->isLocalEnvironment()) {
             return;
         }
-
         Cache::add($key, 0, self::RATE_LIMIT_TTL);
         Cache::increment($key);
         if (!Cache::has($key . ':timer')) {
@@ -388,15 +337,16 @@ class AuthController extends Controller {
         }
     }
 
-    private function retriesLeft(string $key): int {
+    private function retriesLeft(string $key): int
+    {
         if ($this->isLocalEnvironment()) {
             return PHP_INT_MAX;
         }
-        $attempts = Cache::get($key, 0);
-        return max(0, self::MAX_LOGIN_ATTEMPTS - $attempts);
+        return max(0, self::MAX_LOGIN_ATTEMPTS - Cache::get($key, 0));
     }
 
-    private function clearLoginAttempts(string $key): void {
+    private function clearLoginAttempts(string $key): void
+    {
         if ($this->isLocalEnvironment()) {
             return;
         }

@@ -1,73 +1,97 @@
 <?php
 
+declare(strict_types=1);
+
 namespace App\Http\Controllers\Api\Auth;
 
 use App\Http\Controllers\Controller;
 use App\Models\User;
+use App\Services\AppLogger;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Laravel\Socialite\Socialite;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Str;
+use Laravel\Socialite\Facades\Socialite;
+use Laravel\Socialite\Two\AbstractProvider;
+use Throwable;
 
-class GoogleAuthController extends Controller {
-    public function login(Request $request) {
+final class GoogleAuthController extends Controller
+{
+    public function login(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'token' => ['required', 'string'],
+        ]);
+
         try {
-            // Validate the request
-            $request->validate([
-                'token' => 'required|string',
+            /** @var AbstractProvider $driver */
+            $driver = Socialite::driver('google');
+            $googleUser = $driver->userFromToken($validated['token']);
+        } catch (Throwable $e) {
+            AppLogger::warning('Google token verification failed', [
+                'error' => $e->getMessage(),
+                'ip' => $request->ip(),
             ]);
 
-            // Get Google user info using the access token
-            // Correct method name: stateless() for API usage
-            $googleUser = Socialite::driver('google')->user();
-
-            if (!$googleUser) {
-                return response()->json([
-                    'isSuccess' => false,
-                    'message' => 'Invalid Google token',
-                ], 401);
-            }
-
-            // Find or create user
-            $user = User::where('email', $googleUser->getEmail())->first();
-
-            if (!$user) {
-                // Create new user
-                $user = User::create([
-                    'name' => $googleUser->getName(),
-                    'email' => $googleUser->getEmail(),
-                    'google_id' => $googleUser->getId(),
-                    'password' => Hash::make(Str::random(24)), // Random password for Google users
-                    'email_verified_at' => now(), // Google emails are verified
-                ]);
-            } else {
-                // Update Google ID if not set
-                if (!$user->google_id) {
-                    $user->google_id = $googleUser->getId();
-                    $user->save();
-                }
-            }
-
-            // Generate JWT token - use Auth facade instead of auth() helper
-            // Make sure you have JWT package installed (tymon/jwt-auth)
-            $token = Auth::login($user);
-
-            return response()->json([
-                'isSuccess' => true,
-                'authorisation' => [
-                    'token' => $token,
-                    'type' => 'bearer',
-                    'expires_in' => Auth::factory()->getTTL() * 60 // Use Auth facade
-                ],
-                'user' => $user
-            ]);
-        } catch (\Exception $e) {
             return response()->json([
                 'isSuccess' => false,
-                'message' => 'Google authentication failed',
-                'error' => $e->getMessage()
+                'message' => 'Invalid Google token',
             ], 401);
         }
+
+        $email = $googleUser->getEmail();
+        if (!$email) {
+            return response()->json([
+                'isSuccess' => false,
+                'message' => 'Google account did not provide an email address',
+            ], 401);
+        }
+
+        $user = User::where('email', $email)->first();
+
+        if (!$user) {
+            $user = User::create([
+                'email' => $email,
+                'google_id' => $googleUser->getId(),
+                'password' => Hash::make(Str::random(32)),
+                'is_active' => true,
+                'activated_at' => now(),
+                'email_verified_at' => now(),
+            ]);
+        } else {
+            if (isset($user->is_active) && !$user->is_active) {
+                return response()->json([
+                    'isSuccess' => false,
+                    'message' => 'Account is not active',
+                ], 403);
+            }
+
+            if (!$user->google_id) {
+                $user->google_id = $googleUser->getId();
+                $user->email_verified_at ??= now();
+                $user->save();
+            }
+        }
+
+        Auth::guard('web')->login($user, true);
+
+        if ($request->hasSession()) {
+            $request->session()->regenerate();
+        }
+
+        AppLogger::info('Google login successful', [
+            'user_id' => $user->id,
+            'email' => $user->email,
+        ]);
+
+        return response()->json([
+            'isSuccess' => true,
+            'user' => [
+                'id' => $user->id,
+                'email' => $user->email,
+            ],
+            'environment' => app()->environment(),
+        ]);
     }
 }
